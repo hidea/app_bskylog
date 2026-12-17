@@ -101,6 +101,17 @@ jobs:
           mkdir "$D"
           ditto build/macos/Build/Products/Release/bskylog.app "$D/bskylog.app"
           ditto -c -k --sequesterRsrc --keepParent "$D" "$D.zip"
+      # 署名とzipの中身を確認（結果は実行画面の注記に出る）
+      - name: Verify macOS package
+        run: |
+          D="bskylog-${{ needs.version.outputs.v }}-macos"
+          rm -rf verify && mkdir verify && ditto -x -k "$D.zip" verify
+          APP="verify/$D/bskylog.app"
+          LINKS=$(find "$APP" -type l | wc -l | tr -d ' ')
+          SIZE=$(du -sh "$APP" | cut -f1)
+          SIGN=$(codesign -dv "$APP" 2>&1 | grep -E '^(Authority|Signature)=' | head -1)
+          if codesign --verify --deep --strict "$APP" 2>&1; then V=ok; else V=NG; fi
+          echo "::notice title=macOS package::symlinks=$LINKS size=$SIZE codesign-verify=$V $SIGN"
       - uses: actions/upload-artifact@v4
         with: { name: macos, path: "bskylog-*-macos.zip", retention-days: 7 }
 
