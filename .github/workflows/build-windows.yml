@@ -1,103 +1,118 @@
-name: Build Windows
+# Windows + macOS をビルドする。タグ push でドラフト Release、手動実行は Artifacts（7日）。
+# macOS: Secrets (MACOS_CERT_P12 ほか) があれば Developer ID 署名＋公証、なければアドホック署名。
+name: Release
 
 on:
-  # 手動実行（developブランチなどでお試しビルド）
-  workflow_dispatch:
-    inputs:
-      build_type:
-        description: "Build type"
-        required: true
-        default: "debug"
-        type: choice
-        options:
-          - debug
-          - release
-
-  # リリース時（タグプッシュ）
   push:
-    tags:
-      - "v*"
+    tags: ["v*"]          # タグ push で Windows + macOS をビルドしてドラフト Release へ
+  workflow_dispatch:      # 手動のお試しビルド（Artifacts に 7 日保存）
+
+permissions:
+  contents: write
 
 jobs:
-  build-windows:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      v: ${{ steps.v.outputs.v }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        run: |
+          echo "v=$(grep '^version:' pubspec.yaml | sed 's/version: *//')" >> "$GITHUB_OUTPUT"
+
+  windows:
+    needs: version
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-
       - uses: subosito/flutter-action@v2
-        with:
-          channel: stable
-          cache: true
-
-      - name: Install dependencies
-        run: flutter pub get
-
-      - name: Get version from pubspec.yaml
-        id: version
-        shell: pwsh
+        with: { channel: stable, cache: true }
+      - run: flutter pub get
+      - run: flutter build windows --release
+      - shell: pwsh
         run: |
-          $content = Get-Content pubspec.yaml -Raw
-          if ($content -match 'version:\s*(\S+)') {
-              $version = $matches[1]
-              echo "VERSION=$version" >> $env:GITHUB_OUTPUT
-              echo "Version: $version"
-          }
+          $d = "bskylog-${{ needs.version.outputs.v }}-windows"
+          New-Item -ItemType Directory -Path "$d/assets/images" -Force | Out-Null
+          Copy-Item build/windows/x64/runner/Release/* $d -Recurse
+          Copy-Item README.md $d
+          Copy-Item assets/images/* "$d/assets/images"
+          Compress-Archive -Path $d -DestinationPath "$d.zip"
+      - uses: actions/upload-artifact@v4
+        with: { name: windows, path: "bskylog-*-windows.zip", retention-days: 7 }
 
-      - name: Build Windows (Release)
-        if: startsWith(github.ref, 'refs/tags/') || github.event.inputs.build_type == 'release'
-        run: flutter build windows --release
+  macos:
+    needs: version
+    runs-on: macos-latest
+    env:
+      HAS_CERT: ${{ secrets.MACOS_CERT_P12 != '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with: { channel: stable, cache: true }
+      - run: flutter pub get
 
-      - name: Build Windows (Debug)
-        if: github.event.inputs.build_type == 'debug'
-        run: flutter build windows --debug
-
-      - name: Prepare release package
-        if: startsWith(github.ref, 'refs/tags/') || github.event.inputs.build_type == 'release'
-        shell: pwsh
+      # 案A（証明書なし）: 開発用署名をやめてアドホック署名でビルド
+      - name: Use ad-hoc signing on CI
+        if: env.HAS_CERT != 'true'
         run: |
-          $packageDir = "bskylog-${{ steps.version.outputs.VERSION }}-windows"
-          New-Item -ItemType Directory -Path $packageDir -Force
-          Copy-Item -Path build/windows/x64/runner/Release/* -Destination $packageDir -Recurse
-          Copy-Item -Path README.md -Destination $packageDir
-          New-Item -ItemType Directory -Path "$packageDir/assets/images" -Force
-          Copy-Item -Path assets/images/* -Destination "$packageDir/assets/images"
+          sed -i '' \
+            -e 's/"CODE_SIGN_IDENTITY\[sdk=macosx\*\]" = "Apple Development";/"CODE_SIGN_IDENTITY[sdk=macosx*]" = "-";/' \
+            -e 's/DEVELOPMENT_TEAM = U7N5H85PQS;/DEVELOPMENT_TEAM = "";/' \
+            macos/Runner.xcodeproj/project.pbxproj
 
-      - name: Prepare debug package
-        if: github.event.inputs.build_type == 'debug'
-        shell: pwsh
+      - run: flutter build macos --release
+
+      # 案B（Developer ID + 公証）: シークレットがあるときだけ動く
+      - name: Sign with Developer ID and notarize
+        if: env.HAS_CERT == 'true'
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}            # Developer ID Application の .p12 を base64
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}  # "Developer ID Application: ... (TEAMID)"
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}                    # App Store Connect API キー（base64）
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
         run: |
-          $packageDir = "bskylog-${{ steps.version.outputs.VERSION }}-windows-debug"
-          New-Item -ItemType Directory -Path $packageDir -Force
-          Copy-Item -Path build/windows/x64/runner/Debug/* -Destination $packageDir -Recurse
-          Copy-Item -Path README.md -Destination $packageDir
-          New-Item -ItemType Directory -Path "$packageDir/assets/images" -Force
-          Copy-Item -Path assets/images/* -Destination "$packageDir/assets/images"
+          KC=$RUNNER_TEMP/build.keychain; PW=$(uuidgen)
+          security create-keychain -p "$PW" "$KC"
+          security set-keychain-settings -lut 3600 "$KC"
+          security unlock-keychain -p "$PW" "$KC"
+          echo "$MACOS_CERT_P12" | base64 --decode > $RUNNER_TEMP/cert.p12
+          security import $RUNNER_TEMP/cert.p12 -k "$KC" -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$PW" "$KC"
+          security list-keychains -d user -s "$KC"
+          APP=build/macos/Build/Products/Release/bskylog.app
+          for f in "$APP"/Contents/Frameworks/*.framework; do
+            codesign --force --options runtime --timestamp --sign "$MACOS_SIGN_IDENTITY" "$f"
+          done
+          codesign --force --options runtime --timestamp \
+            --entitlements macos/Runner/Release.entitlements \
+            --sign "$MACOS_SIGN_IDENTITY" "$APP"
+          echo "$ASC_KEY_P8" | base64 --decode > $RUNNER_TEMP/key.p8
+          ditto -c -k --keepParent "$APP" $RUNNER_TEMP/notarize.zip
+          xcrun notarytool submit $RUNNER_TEMP/notarize.zip --wait \
+            --key $RUNNER_TEMP/key.p8 --key-id "$ASC_KEY_ID" --issuer "$ASC_ISSUER_ID"
+          xcrun stapler staple "$APP"
 
-      - name: Create zip (Release)
-        if: startsWith(github.ref, 'refs/tags/') || github.event.inputs.build_type == 'release'
-        run: Compress-Archive -Path bskylog-${{ steps.version.outputs.VERSION }}-windows -DestinationPath bskylog-${{ steps.version.outputs.VERSION }}-windows.zip
+      # zip はシンボリックリンクを保ったまま作る（今の配布 zip はここが崩れている）
+      - run: |
+          D="bskylog-${{ needs.version.outputs.v }}-macos"
+          mkdir "$D"
+          ditto build/macos/Build/Products/Release/bskylog.app "$D/bskylog.app"
+          ditto -c -k --sequesterRsrc --keepParent "$D" "$D.zip"
+      - uses: actions/upload-artifact@v4
+        with: { name: macos, path: "bskylog-*-macos.zip", retention-days: 7 }
 
-      - name: Create zip (Debug)
-        if: github.event.inputs.build_type == 'debug'
-        run: Compress-Archive -Path bskylog-${{ steps.version.outputs.VERSION }}-windows-debug -DestinationPath bskylog-${{ steps.version.outputs.VERSION }}-windows-debug.zip
-
-      # 手動ビルド時はArtifactとしてアップロード
-      - name: Upload artifact (Manual build)
-        if: github.event_name == 'workflow_dispatch'
-        uses: actions/upload-artifact@v4
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [windows, macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { merge-multiple: true }
+      - uses: softprops/action-gh-release@v2
         with:
-          name: bskylog-${{ steps.version.outputs.VERSION }}-windows-${{ github.event.inputs.build_type }}
-          path: bskylog-*.zip
-          retention-days: 7
-
-      # タグプッシュ時はReleaseにアップロード（ドラフトで作成）
-      # ローカルでビルドしたmacOS版は後から追加でアップロード
-      - name: Upload to Release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v1
-        with:
-          files: bskylog-${{ steps.version.outputs.VERSION }}-windows.zip
+          files: bskylog-*.zip
           draft: true
           generate_release_notes: true
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
